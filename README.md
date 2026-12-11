@@ -30,6 +30,7 @@ Fully automatic, privacy-first, and built on the Model Context Protocol.
 - [The LangGraph pipeline](#-the-langgraph-pipeline)
 - [Reliability & privacy by design](#-reliability--privacy-by-design)
 - [Evaluation](#-evaluation)
+- [Known limitations](#-known-limitations)
 - [Project structure](#-project-structure)
 - [Setup, step by step](#-setup-step-by-step)
 - [Usage](#-usage)
@@ -45,10 +46,10 @@ Small businesses run on WhatsApp: *"Sharma Traders, Jaipur received ₹15,000, U
 
 | | Feature | How |
 |---|---|---|
-| 📥 | **Ingest** payment messages from finance groups | WhatsApp MCP server; only groups whose name contains `sales`, `payment`, `collection`, `finance`, … |
-| 🧠 | **Extract** transactions from free text (English + Hinglish) | One LLM call per run (Groq · `qwen/qwen3.8-27b`), strict JSON validated with Pydantic |
+| 📥 | **Ingest** payment messages from finance groups | WhatsApp MCP server; only groups whose name contains `sales`, `payment(s)`, `collection`, `recovery`, `finance`, `accounts` or `billing` |
+| 🧠 | **Extract** transactions from free text (English + Hinglish) | LLM calls in batches of 5 messages (Groq · `qwen/qwen3.8-27b`), strict JSON validated with Pydantic, one retry on invalid output |
 | 📒 | **Write** a 10-column ledger to Google Sheets | Python computes the row range. The LLM never touches the Sheet |
-| 🔁 | **Never duplicate, never lose** a message | SQLite dedup, plus "mark processed only after a successful write" |
+| 🔁 | **Retry-safe**: never lose a message, no re-logging on retries or overlapping runs | SQLite message dedup, a single-run lock, and "mark processed only after a successful write" (at-least-once, see [Known limitations](#-known-limitations)) |
 | 📊 | **Daily summary** to WhatsApp at 21:00 | Plain Python math (no LLM), Indian number format (₹1,17,050) |
 | 🖥️ | **Live dashboard** | Streamlit: KPIs, filters, charts, ledger table, "Run pipeline now" button |
 | ⏰ | **Runs by itself** | Windows Task Scheduler: bridge at logon, ingestion every 30 min, summary daily |
@@ -181,7 +182,7 @@ flowchart LR
 |---|---|---|
 | LLM's job | Called 8 Sheets tools itself: found the sheet, counted rows, computed ranges | **Only turns text into JSON.** Python does all I/O and arithmetic |
 | Tools given to the LLM | 8 (and any returned tool name was executed) | **Zero** |
-| Agent loop | `while True`, no limit | No loop: one LLM call, one retry on invalid JSON |
+| Agent loop | `while True`, no limit | No loop: one call per batch of 5 messages, one retry on invalid JSON |
 | Date & original message | Typed by the LLM | Copied by Python from the source message |
 | When messages are marked | After any write, even partial | Only after a successful write. Errors mark nothing |
 | Structure | One 150-line script | `core/` package + LangGraph graph with typed state |
@@ -206,7 +207,7 @@ flowchart TD
     M --> E3([END])
 ```
 
-Each node calls one small function from `core/` and returns only the state keys it changes. The routers are plain `if/else`, so the path is predictable. All five paths are covered by tests:
+Each node calls one small function from `core/` and returns only the state keys it changes. Nodes never raise: on failure they set an `error` key and the router sends the run to `END`. The routers are plain `if/else`, so the path is predictable. The five paths:
 
 | Path | Route | Marked processed? |
 |---|---|---|
@@ -230,9 +231,10 @@ Each node calls one small function from `core/` and returns only the state keys 
 - 🔒 Secrets live in `.env` (git-ignored). `.env.example` documents the keys.
 
 **Reliability**
-- ✅ **Exactly-once ledger rows:** SQLite dedup, plus marking only after a successful write.
-- ✅ **Single-run lock** (`data/pipeline.lock`): the scheduled run and the dashboard button can never ingest the same messages twice. A stale lock (>15 min) is replaced automatically.
+- ✅ **Message-level dedup + commit-after-write:** a processed message is never sent to the LLM or written again (SQLite), and nothing is marked processed when extraction or the Sheet write fails, so failures are retried, not lost. This is *at-least-once*: a crash between the Sheet write and the mark would write those rows again (see [Known limitations](#-known-limitations)).
+- ✅ **Single-run lock** (`data/pipeline.lock`, created with `O_CREAT | O_EXCL`): the scheduled run and the dashboard button cannot run at the same time on this machine, so they never write the same new messages in parallel. A stale lock (>15 min) is replaced automatically.
 - ✅ **Validated LLM output:** Pydantic schema (`amount` is a number, `status ∈ {Received, Pending, Unknown}`, `source` in range), one retry that includes the error, then a clean failure.
+- ✅ **Checked Sheet write:** the Sheets server can return an error text instead of raising, so the run fails unless `updatedRows` equals the number of rows sent.
 - ✅ **Feedback-loop guard:** `summary.py` refuses to post into a monitored group, because its own summary would be re-ingested as transactions.
 - ✅ **Media-safe:** image messages without a caption never reach the LLM. v1 wrote a junk row for them.
 - ✅ **Meaningful exit codes** for Task Scheduler (`0` ok / `1` error), and UTF-8 output so `₹` survives redirected logs.
@@ -266,13 +268,29 @@ Predicted transactions are paired with the labels per message, then every field 
 | v1 | **held-out** | 100% | 100% | 94.8% | 2.9% | 80.0% |
 | v2 | **held-out** | 96.7% | 100% | **100%** | **0%** | **96.7%** |
 
-**What changed between v1 and v2** ([`evals/prompts/`](evals/prompts/)): on the dev set, 5 of v1's 6 failures were one pattern, a business name put in `client_name`. v2 defines `shop_name`, `client_name`, `location` and `status`. On the held-out set, field accuracy went from 94.8% to 100%.
+**What changed between v1 and v2** ([`evals/prompts/`](evals/prompts/)): on the dev set, v1 got 6 messages wrong. In 4 of them a business name was put in `client_name`; the other two were a city inside `shop_name` and a guessed `status`. v2 defines `shop_name`, `client_name`, `location` and `status`. On the held-out set, field accuracy went from 94.8% to 100%.
+
+**How to read the numbers:** *field accuracy* is the average over the 8 LLM-filled fields, counted only on transactions the model matched to a labelled one. A missed or invented transaction does not lower it, it shows up in recall and precision, which is why v2 has 100% field accuracy and 96.7% precision. *Hallucinated fields* means a field that is empty in the label but filled by the model. The held-out set has 29 labelled transactions, is synthetic and was labelled by one person, so treat 100% as evidence that the fix worked on unseen messages, not as proof of real-world accuracy.
 
 **Known failure:** v2 reads a delivery or order message ("50 bori cement deliver karni hai") as a transaction, once in each set. A rule for it made other cases worse, so it was dropped.
 
 **What the eval found in production:** with 20 messages in one call (the old behaviour), the request needed ~1,900 output tokens, above Groq's free-tier limit of 1,000 per minute, so it failed with `429` on every retry and the run never completed. Extraction now goes in chunks of `EXTRACT_BATCH_SIZE` (default 5) with rate-limit backoff.
 
-Offline unit tests (no API key needed) cover the extractor and the scorer: `uv run pytest`.
+22 offline unit tests (no API key needed) cover the extractor and the scorer: `uv run pytest`. They also check that the dev and held-out sets share no message. GitHub Actions runs them on every push and pull request. The graph routes, Sheets range, SQLite dedup, lock and summary are not unit-tested yet.
+
+## ⚠️ Known limitations
+
+What the code does *not* do today, so you know where the edges are:
+
+- **At-least-once, not exactly-once.** If the process dies after the Sheet write but before the messages are marked processed, the next run writes those rows again.
+- **Dedup is per message, not per payment.** The key is the full raw message text (timestamp, chat name, sender, text). Renaming a group or sender makes an old message look new, and one payment reported in two different messages becomes two rows.
+- **Only the last 20 messages per group** are fetched each run (`MESSAGES_PER_GROUP`). In a very busy group, older unseen messages are never picked up.
+- **One failing batch fails the whole run.** Nothing is marked, so the next run retries everything, which can stall on a large backlog.
+- **Group matching is a keyword substring check** on the group name, so any group with e.g. "accounts" in its name is read.
+- **No amount sanity check** (`amount > 0`, upper bound) and no verification against a bank. `Received` means the *message says* so.
+- **Each write reads the whole Sheet** to find the next free row.
+- **`mcp-google-sheets@latest` is not pinned** (only `mcp<2`), and starting it needs internet access. An offline laptop makes the run fail and retry.
+- **Windows-only scheduling:** Task Scheduler runs only while the laptop is on and the user is logged in. WhatsApp access uses an unofficial bridge (`whatsmeow`).
 
 ---
 
@@ -293,15 +311,23 @@ Khata-AI/
 │   └── graph.py           #   LangGraph state, nodes, routing, run_pipeline()
 ├── data/
 │   ├── sample_messages.json   # offline test data
-│   ├── processed_msg.db       # (git-ignored)
+│   ├── demo_ledger.csv        # fictional ledger for the public dashboard demo
+│   ├── processed_msg.db       # (git-ignored) SQLite dedup
+│   ├── pipeline.lock          # (git-ignored) single-run lock
 │   └── logs/                  # (git-ignored) client / summary / bridge logs
 ├── scripts/               # Windows Task Scheduler
 │   ├── run_client.cmd · run_summary.cmd · run_bridge.cmd
 │   ├── run_hidden.pyw     #   no console window, real exit code
 │   └── register_tasks.ps1 #   creates the 3 tasks
-├── evals/                 # labelled dataset, scorer, run_evals.py, reports/
-├── tests/                 # offline unit tests (pytest)
-├── docs/images/           # README screenshots
+├── evals/
+│   ├── dataset.jsonl · heldout.jsonl   # 62 dev + 30 held-out labelled messages
+│   ├── prompts/                        # v1.txt, v2.txt
+│   ├── scoring.py · run_evals.py       # scorer and runner
+│   └── reports/                        # one .md + .json per run
+├── tests/                 # 22 offline unit tests (pytest): extractor + scorer
+├── .github/workflows/ci.yml   # runs pytest on push and pull request
+├── .streamlit/config.toml     # dashboard bound to localhost
+├── docs/                  # screenshots, demo video, architecture diagram, walkthrough
 └── .env.example
 ```
 
@@ -369,6 +395,7 @@ copy .env.example .env
 | `EXTRACT_BATCH_SIZE` | `5` | Messages per LLM call (keeps each call under Groq's free-tier output limit) |
 | `SUMMARY_CHAT_JID` | `91XXXXXXXXXX@s.whatsapp.net` | Where the summary goes (**not** a monitored group) |
 | `USE_SAMPLE_DATA` / `DRY_RUN` | `false` | Offline development modes |
+| `DEMO_MODE` | `false` | Dashboard reads `data/demo_ledger.csv` (fictional data) and needs no credentials. Always on when hosted on Streamlit Community Cloud |
 
 ### 6. First run
 
@@ -403,14 +430,16 @@ This creates *WhatsApp Bridge* (at logon), *Ingestion* (every 30 min) and *Daily
 $env:USE_SAMPLE_DATA="true"; $env:DRY_RUN="true"; uv run python client.py
 ```
 
-`USE_SAMPLE_DATA` reads `data/sample_messages.json`, and `DRY_RUN` prints rows instead of writing them and marks nothing. With both set, no MCP server is started at all.
+`USE_SAMPLE_DATA` reads `data/sample_messages.json`, and `DRY_RUN` prints rows instead of writing them and marks nothing. With both set, no MCP server is started at all. Setting `USE_SAMPLE_DATA=true` *without* `DRY_RUN=true` writes the sample rows to your real Sheet.
+
+**Demo mode.** `DEMO_MODE=true uv run streamlit run dashboard.py` shows the dashboard on the fictional `data/demo_ledger.csv`. No `.env` keys are needed, and the "Run pipeline now" button is disabled.
 
 ---
 
 ## 🧩 Engineering challenges solved
 
 - **LLM reliability:** moved the LLM from a tool-calling agent (wrong row counts, junk rows, unbounded loop) to a single validated extraction call.
-- **Exactly-once processing:** dedup + commit-after-write + a cross-process lock.
+- **Retry-safe processing:** message dedup + commit-after-write + a cross-process lock (at-least-once, see Known limitations).
 - **Auditability:** every ledger row keeps the original message and its exact WhatsApp timestamp.
 - **Structured extraction from messy chat:** Hinglish, several transactions per message, image captions, `₹`/`Rs`/comma amounts.
 - **Upstream breakages, diagnosed and fixed:**
@@ -425,8 +454,11 @@ $env:USE_SAMPLE_DATA="true"; $env:DRY_RUN="true"; uv run python client.py
 
 ## 🗺️ Roadmap
 
+- Idempotent Sheet writes (skip rows whose key is already in the Sheet), to close the write-then-mark crash window
 - Persistent MCP sessions (today each tool call starts the server, ~6 s)
 - Message-ID based dedup instead of full-text dedup
+- Amount sanity check (`> 0`, upper bound) and negative examples for delivery/order messages
+- Tests for the graph routes, Sheets range, dedup and lock
 - Optional allowlist for individual (non-group) chats
 - Always-on listener instead of 30-minute polling
 
